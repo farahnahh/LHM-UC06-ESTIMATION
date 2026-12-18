@@ -1,0 +1,384 @@
+-- CP6UA19O A2 | UC06 Prepare Treatment Cost Estimate
+-- Working formal specification v2.0, manually reviewed against OMG OCL 2.4.
+-- Manual review only: not parser-checked, model-type-checked or executed.
+-- Source: CP6UA19O_A1_33126932.pdf Fig 2.1, pp. 3-4, 9-12, 14-16, 21.
+-- New A2 assumptions: see UC06_Model_Contract_v2.md; not LHM facts.
+--
+-- MODEL CONTRACT (needed to resolve names/types in this OCL):
+-- Decimal maps to OCL Real over the exact finite decimal subset; Java BigDecimal.
+-- Optional values are nullable single-valued model properties/results, NOT Optional types in OCL.
+-- ItemKind = SERVICE, MEDICATION, RESTART_FEE, NON_CHARGEABLE.
+-- FundingMode = DIRECT, INSURANCE.
+-- Existing association roles: availableCourses : Set(TreatmentCourse),
+-- TreatmentCourse.plannedItems : OrderedSet(TreatmentServiceItem),
+-- TreatmentCourse.contact : Practitioner, CostEstimate.lines : OrderedSet(EstimateLine),
+-- TreatmentCharge.item : TreatmentServiceItem, TreatmentCharge.fundingPolicy : FundingChargePolicy,
+-- InsuranceChargePolicy.policy : InsurancePolicy.
+-- A2 names for otherwise unnamed association ends:
+-- TreatmentCourse.client : Client; TreatmentCourse.policy : InsurancePolicy[0..1];
+-- TreatmentServiceItem.course : TreatmentCourse; CostEstimate.course : TreatmentCourse;
+-- EstimateLine.sourceItem : TreatmentServiceItem; EstimateLine.owner : CostEstimate[0..1].
+-- OrderedSet represents the chosen ordered, unique association semantics; Java List plus uniqueness.
+-- validate/validateInputs return Sequence(String), allowing repeated messages.
+-- All existing fields retain names and multiplicities shown in Fig 2.1.
+-- Query views plannedItems(), applicablePolicy(), breakdown(), adjustmentFor(),
+-- isChargeable(), validateInputs(), validate(), findCourse(), amount(), total(),
+-- baseAmount() and adjust() are side-effect-free for modelled inputs.
+-- InsurancePolicy.terms : Set(Tuple(kind: ItemKind, typeCode: String, delta: Real))
+-- is a NEW read-only model projection of every entry in suppliedAdjustments, not a second store.
+-- The input boundary rejects duplicate raw kind/type keys BEFORE constructing a map,
+-- and rejects known ambiguous/unresolved applicability even if a candidate key has a value.
+-- Missing terms remain absent and adjustmentFor returns null. Never default to zero.
+-- These boundary obligations are not proved by the uniqueness invariant on the constructed map.
+-- For the prototype an insured chargeable item needs a non-null typeCode.
+-- OCL helpers (def) are pure specification definitions, not extra user-facing operations.
+-- Model object construction establishes mandatory associations atomically; raw invalid input
+-- is not necessarily a well-formed model object. Invalid monetary inputs may be represented.
+-- Preconditions state eligibility; Java also handles invalid calls defensively.
+-- Postconditions describe NORMAL successful return. AF4, cancellation and input loading
+-- failures need separate Java/JUnit evidence. No OCL engine is mandated by the brief.
+
+-- 1. Structural multiplicity / navigation and model query views (SCON01-11).
+context TreatmentCourse
+inv SCON01_02_RequiredPeople:
+    not self.client.oclIsUndefined() and not self.contact.oclIsUndefined()
+inv SCON03_ItemMembership:
+    self.plannedItems->forAll(i | i.course = self)
+inv A2_AS02_UniqueItemIds:
+    self.plannedItems->isUnique(i | i.itemId)
+
+context TreatmentServiceItem
+inv SCON03_OneCourse:
+    not self.course.oclIsUndefined() and self.course.plannedItems->includes(self)
+
+context TreatmentCourse::plannedItems() : OrderedSet(TreatmentServiceItem)
+body: self.plannedItems
+
+context TreatmentCourse::applicablePolicy() : InsurancePolicy
+body: self.policy
+
+context TreatmentCostEstimationSystem
+inv SCON08_A2_AS02_UniqueCourseIds:
+    self.availableCourses->isUnique(c | c.courseId)
+
+context CostEstimate
+inv SCON04_05_CompleteOwnedResult:
+    not self.course.oclIsUndefined() and self.lines->notEmpty() and
+    self.lines->forAll(l | l.owner = self and l.sourceItem.course = self.course)
+
+context EstimateLine
+inv SCON05_06_LineReferences:
+    not self.sourceItem.oclIsUndefined() and
+    (if self.owner = null then true else self.owner.lines->includes(self) endif)
+inv ValidCalculatedValues:
+    self.base >= 0 and self.adjustedBase >= 0 and self.providerAddition >= 0
+
+context TreatmentCharge
+inv SCON09_10_ConfiguredCharge:
+    not self.item.oclIsUndefined() and not self.fundingPolicy.oclIsUndefined()
+
+context InsuranceChargePolicy
+inv SCON11_PolicyRequired:
+    not self.policy.oclIsUndefined()
+
+-- SCON07: policy is a single-valued optional association; BR10 constrains eligibility.
+-- Reverse 0..* associations are not extra stored collections. No arbitrary upper bounds.
+-- Exclusive EstimateLine.owner and TreatmentServiceItem.course are single-valued;
+-- controlled construction must prevent rebinding or sharing in Java.
+
+-- 2. Item-level rules (BR05-09, BR14, A2-AS08).
+context TreatmentServiceItem::isChargeable() : Boolean
+body: self.kind = ItemKind::SERVICE or self.kind = ItemKind::MEDICATION or
+      self.kind = ItemKind::RESTART_FEE
+
+context TreatmentServiceItem
+-- The helpers below deliberately distinguish costing-input validity from object invariants.
+def: baseInputsValid() : Boolean =
+    if self.kind = ItemKind::MEDICATION then
+        not self.unitPrice.oclIsUndefined() and self.unitPrice >= 0 and
+        not self.quantity.oclIsUndefined() and self.quantity > 0
+    else
+        if self.kind = ItemKind::SERVICE or self.kind = ItemKind::RESTART_FEE then
+            not self.quotedBase.oclIsUndefined() and self.quotedBase >= 0
+        else
+            self.kind = ItemKind::NON_CHARGEABLE
+        endif
+    endif
+
+def: providerInputsValid() : Boolean =
+    if self.providerRequired then
+        self.isChargeable() and not self.providerAddition.oclIsUndefined() and
+        self.providerAddition >= 0
+    else
+        self.providerAddition = null or self.providerAddition = 0
+    endif
+
+def: inputsValid() : Boolean =
+    self.baseInputsValid() and self.providerInputsValid()
+
+-- Expected values are independent formula definitions; null = not computable/applicable.
+def: expectedBase() : Real =
+    if self.isChargeable() and self.baseInputsValid() then
+        if self.kind = ItemKind::MEDICATION then self.unitPrice * self.quantity
+        else self.quotedBase endif
+    else null endif
+
+def: expectedProvider() : Real =
+    if self.providerInputsValid() then
+        if self.providerRequired then self.providerAddition else 0 endif
+    else null endif
+
+-- A2 diagnostic contract: fixed order; report every applicable invalid input category.
+context TreatmentServiceItem
+def: inputDiagnostics() : Sequence(String) =
+    (if (self.kind = ItemKind::SERVICE or self.kind = ItemKind::RESTART_FEE) and
+        (self.quotedBase.oclIsUndefined() or self.quotedBase < 0)
+     then Sequence{'INVALID_QUOTE'} else Sequence{} endif)
+    ->union(if self.kind = ItemKind::MEDICATION and
+        (self.unitPrice.oclIsUndefined() or self.unitPrice < 0)
+     then Sequence{'INVALID_UNIT_PRICE'} else Sequence{} endif)
+    ->union(if self.kind = ItemKind::MEDICATION and
+        (self.quantity.oclIsUndefined() or self.quantity <= 0)
+     then Sequence{'INVALID_QUANTITY'} else Sequence{} endif)
+    ->union(if not self.providerInputsValid()
+     then Sequence{'INVALID_PROVIDER_ADDITION'} else Sequence{} endif)
+
+context TreatmentServiceItem::validateInputs() : Sequence(String)
+post BR06_07_14_InputDiagnostics:
+    result = self.inputDiagnostics() and result->isEmpty() = self.inputsValid()
+
+-- 3. Insurance policy lookup (BR11, R-001; typed term view is an A2 model refinement).
+context InsurancePolicy
+inv A2_AS05_UniqueTermKeys:
+    self.terms->forAll(t | not t.kind.oclIsUndefined() and
+        not t.typeCode.oclIsUndefined() and not t.delta.oclIsUndefined()) and
+    self.terms->isUnique(t | Tuple{kind = t.kind, typeCode = t.typeCode})
+
+context InsurancePolicy::adjustmentFor(item : TreatmentServiceItem) : Real
+body:
+    if item.oclIsUndefined() then null
+    else
+        if item.typeCode.oclIsUndefined() then null
+        else
+            let matches : Set(Tuple(kind: ItemKind, typeCode: String, delta: Real)) =
+                self.terms->select(t | t.kind = item.kind and t.typeCode = item.typeCode)
+            in
+                if matches->size() = 1 then matches->any(t | true).delta
+                else null endif
+        endif
+    endif
+
+context InsurancePolicy
+def: expectedInsuredBase(base : Real, i : TreatmentServiceItem) : Real =
+    let delta : Real = self.adjustmentFor(i) in
+        if base.oclIsUndefined() or delta.oclIsUndefined() then null
+        else
+            if base >= 0 and base + delta >= 0 then base + delta
+            else null endif
+        endif
+
+-- 4. Funding compatibility and course eligibility (BR03, BR06-11, BR13-14).
+context TreatmentCourse
+def: fundingContextValid() : Boolean =
+    if self.fundingMode = FundingMode::DIRECT then self.policy = null
+    else self.fundingMode = FundingMode::INSURANCE and not self.policy.oclIsUndefined()
+    endif
+
+def: expectedAdjustedBase(i : TreatmentServiceItem) : Real =
+    if not self.fundingContextValid() or not i.isChargeable() or not i.baseInputsValid() then null
+    else
+        if self.fundingMode = FundingMode::DIRECT then i.expectedBase()
+        else self.policy.expectedInsuredBase(i.expectedBase(), i) endif
+    endif
+
+def: readyForEstimate() : Boolean =
+    self.fundingContextValid() and
+    self.plannedItems()->exists(i | i.isChargeable()) and
+    self.plannedItems()->forAll(i | i.inputsValid()) and
+    self.plannedItems()->select(i | i.isChargeable())->forAll(i |
+        not self.expectedAdjustedBase(i).oclIsUndefined()) and
+    self.plannedItems()->select(i | i.kind = ItemKind::RESTART_FEE)->size() <= 1
+
+-- The last conjunct is A2-AS07 (at most one supplied restart-fee item), NOT detection of fee applicability.
+-- No invariant requires an arbitrary supplied plan to be readyForEstimate(). Empty plans are legal.
+
+-- Diagnostic codes for course-level errors and item-specific costing errors.
+-- Insurance checks run only for structurally compatible insured courses and chargeable items.
+-- A missing term is reported even when monetary base inputs are invalid.
+-- Negative adjusted base is checked only when a base and a matching delta exist.
+context TreatmentCourse
+def: insuranceDiagnostics(i : TreatmentServiceItem) : Sequence(String) =
+    if self.fundingContextValid() and self.fundingMode = FundingMode::INSURANCE and i.isChargeable() then
+        let delta : Real = self.policy.adjustmentFor(i) in
+            if delta.oclIsUndefined() then Sequence{'MISSING_OR_UNRESOLVED_TERM'}
+            else
+                if i.baseInputsValid() then
+                    if i.expectedBase() + delta < 0 then Sequence{'NEGATIVE_ADJUSTED_BASE'}
+                    else Sequence{} endif
+                else Sequence{} endif
+            endif
+    else Sequence{} endif
+
+def: courseDiagnostics() : Sequence(String) =
+    let global : Sequence(String) =
+        (if not self.fundingContextValid() then Sequence{'FUNDING_CONTEXT'}
+         else Sequence{} endif)
+        ->union(if not self.plannedItems()->exists(i | i.isChargeable())
+         then Sequence{'NO_CHARGEABLE_ITEM'} else Sequence{} endif)
+        ->union(if self.plannedItems()->select(i | i.kind = ItemKind::RESTART_FEE)->size() > 1
+         then Sequence{'DUPLICATE_RESTART_FEE'} else Sequence{} endif)
+    in self.plannedItems()->asSequence()->iterate(i; acc : Sequence(String) = global |
+        acc->union(i.inputDiagnostics()->union(self.insuranceDiagnostics(i))
+            ->collect(d | i.itemId.concat(':').concat(d))))
+
+-- 5. Concrete Bridge calculation contracts (BR08, BR12-15, BR17).
+context TreatmentServiceCharge
+inv CompatibleQuotedItem:
+    self.item.kind = ItemKind::SERVICE or self.item.kind = ItemKind::RESTART_FEE
+
+context MedicationCharge
+inv CompatibleMedicationItem:
+    self.item.kind = ItemKind::MEDICATION
+
+context TreatmentServiceCharge::baseAmount() : Real
+pre ValidQuote: self.item.baseInputsValid()
+post BR08_QuotedBase: result = self.item.quotedBase
+
+context MedicationCharge::baseAmount() : Real
+pre ValidPriceAndQuantity: self.item.baseInputsValid()
+post BR08_MedicationBase: result = self.item.unitPrice * self.item.quantity
+
+-- This specification helper describes the two known implementors, NOT a Java type-switch.
+-- New funding implementors would extend the formal model's expected-value definition.
+-- The Java Bridge must still dispatch polymorphically via FundingChargePolicy.adjust().
+context FundingChargePolicy
+def: expectedAdjustment(base : Real, i : TreatmentServiceItem) : Real =
+    if base.oclIsUndefined() or i.oclIsUndefined() then null
+    else
+        if base < 0 or not i.isChargeable() then null
+        else
+            if self.oclIsKindOf(DirectClientChargePolicy) then base
+            else
+                if self.oclIsKindOf(InsuranceChargePolicy) then
+                    self.oclAsType(InsuranceChargePolicy).policy.expectedInsuredBase(base, i)
+                else null endif
+            endif
+        endif
+    endif
+
+context FundingChargePolicy::adjust(base : Real, item : TreatmentServiceItem) : Real
+pre BR11_13_ApplicableAdjustment:
+    not self.expectedAdjustment(base, item).oclIsUndefined()
+post BR12_13_CorrectAdjustment:
+    result = self.expectedAdjustment(base, item)
+-- The shared interface defines the eligibility contract, not stronger subtype preconditions.
+-- Java defensively rejects invalid requests; modelled successful inputs meet this contract.
+
+context TreatmentCharge::estimateLine() : EstimateLine
+pre ValidChargeInputs: self.item.isChargeable() and self.item.inputsValid()
+pre ApplicableFunding:
+    not self.fundingPolicy.expectedAdjustment(self.item.expectedBase(), self.item).oclIsUndefined()
+post BR08_15_17_NewCalculatedLine:
+    not result.oclIsUndefined() and result.oclIsNew() and result.owner = null and
+    result.sourceItem = self.item and result.description = self.item.description and
+    result.base = self.item.expectedBase() and
+    result.adjustedBase = self.fundingPolicy.expectedAdjustment(result.base, self.item) and
+    result.providerAddition = self.item.expectedProvider() and
+    result.amount() = result.adjustedBase + result.providerAddition
+-- Do not call estimateLine() inside another OCL predicate: it creates objects.
+
+-- 6. Result queries and derived values (BR17-18).
+context EstimateLine::amount() : Real
+body: self.adjustedBase + self.providerAddition
+
+context CostEstimate::breakdown() : OrderedSet(EstimateLine)
+body: self.lines
+
+context CostEstimate::total() : Real
+body: self.lines->collect(l | l.amount())->sum()
+-- /amount and /total in A1 are read-only derivations of amount() and total(), respectively.
+context EstimateLine::amount : Real
+derive: self.amount()
+
+context CostEstimate::total : Real
+derive: self.total()
+
+-- 7. Public system operation contracts (BR01-04, BR16-20).
+context TreatmentCostEstimationSystem
+def: authorised(c : TreatmentCourse) : Boolean =
+    not c.oclIsUndefined() and self.availableCourses->includes(c)
+
+context TreatmentCostEstimationSystem::findCourse(id : String) : TreatmentCourse
+post BR01_AuthorisedLookup:
+    let matches : Set(TreatmentCourse) = self.availableCourses->select(c | c.courseId = id) in
+        if matches->isEmpty() then result = null
+        else result = matches->any(c | true) endif
+
+context TreatmentCostEstimationSystem::validate(course : TreatmentCourse) : Sequence(String)
+post BR04_ValidationOutcome:
+    if self.authorised(course) then
+        result = course.courseDiagnostics() and result->isEmpty() = course.readyForEstimate()
+    else result = Sequence{'Course unavailable'} endif
+-- A2 diagnostic convention: no course-specific details for unauthorised objects.
+-- No precondition requires valid costing inputs. Return useful diagnostics for identified errors.
+
+context TreatmentCostEstimationSystem::estimate(course : TreatmentCourse) : CostEstimate
+pre BR02_AuthorisedCourse: self.authorised(course)
+pre BR03_04_ReadyForEstimation:
+    if self.authorised(course) then course.readyForEstimate() else false endif
+
+post BR16_CompleteAndExclusive:
+    not result.oclIsUndefined() and result.oclIsNew() and result.course = course and
+    result.breakdown()->notEmpty() and
+    result.breakdown()->forAll(l | l.owner = result and l.oclIsNew() and
+        course.plannedItems()->includes(l.sourceItem) and l.sourceItem.isChargeable()) and
+    course.plannedItems()->select(i | i.isChargeable())->forAll(i |
+        result.breakdown()->one(l | l.sourceItem = i)) and
+    result.breakdown()->collect(l | l.sourceItem)->asSequence() =
+        course.plannedItems()->select(i | i.isChargeable())->asSequence()
+
+post BR08_09_12_13_15_17_18_CorrectAmounts:
+    result.breakdown()->forAll(l |
+        l.description = l.sourceItem.description and
+        l.base = l.sourceItem.expectedBase() and
+        l.adjustedBase = course.expectedAdjustedBase(l.sourceItem) and
+        l.providerAddition = l.sourceItem.expectedProvider() and
+        l.amount() = l.adjustedBase + l.providerAddition) and
+    result.total() = result.breakdown()->collect(l | l.amount())->sum()
+
+post BR20_UnchangedTreatmentContext:
+    self.availableCourses = self.availableCourses@pre and
+    course.courseId = course.courseId@pre and course.fundingMode = course.fundingMode@pre and
+    course.client = course.client@pre and course.contact = course.contact@pre and
+    course.client.clientId = course.client.clientId@pre and
+    course.client.name = course.client.name@pre and
+    course.contact.practitionerId = course.contact.practitionerId@pre and
+    course.contact.name = course.contact.name@pre and
+    course.plannedItems = course.plannedItems@pre and
+    course.plannedItems()->forAll(i |
+        i.course = i.course@pre and i.itemId = i.itemId@pre and
+        i.description = i.description@pre and i.kind = i.kind@pre and
+        i.typeCode = i.typeCode@pre and i.quotedBase = i.quotedBase@pre and
+        i.unitPrice = i.unitPrice@pre and i.quantity = i.quantity@pre and
+        i.providerRequired = i.providerRequired@pre and i.providerAddition = i.providerAddition@pre) and
+    course.policy = course.policy@pre and
+    (if course.policy = null then true else
+        course.policy.policyId = course.policy.policyId@pre and
+        course.policy.insurerName = course.policy.insurerName@pre and
+        course.policy.terms = course.policy.terms@pre endif)
+
+-- 8. Verification beyond ordinary OCL operation contracts:
+-- BR19 / AF4: controlled mid-calculation failure after a previous successful line;
+-- no completed or partial estimate exposed; pending lines abandoned; treatment state unchanged.
+-- A package-private line-calculation seam delegates to the real Bridge by default.
+-- A test wrapper completes the first line, then throws on the second; no new funding
+-- implementor or artificial production business rule is introduced. Normal-return OCL
+-- postconditions do not specify exceptional returns.
+-- OP01/02: application confirmation/cancellation; no estimation on cancel.
+-- OP04/07: Bridge delegation and hierarchical component implementation.
+-- OP05/06: exact decimal calculations; display rounding only; presentation difference disclosed.
+-- BR20: read-only model inputs and transient estimates; tests for preservation on success/failure.
+-- A2-AS05: raw duplicate keys and known ambiguous/unresolved applicability rejected at
+-- input boundary BEFORE estimation; verify independently of the constructed term view.
+-- SCON03/05: association binding/ownership tests; OCL checks coherent object model after construction.
+-- R-003: omitted restart fee cannot be detected without an upstream applicability signal.

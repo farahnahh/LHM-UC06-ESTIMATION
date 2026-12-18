@@ -1,0 +1,9 @@
+UC06 recovery package – provenance notice
+
+This project was reconstructed from the Appendix D software listing in CP6UA19O_A2_Appendix_D_Software_Listing.docx, recovered from the user's Library. It is NOT the original standalone Maven project archive and cannot be represented as byte-for-byte identical to the original workspace.
+
+The OCL file is a separately recovered Library artifact: UC06_OCL_v2.ocl.
+
+Recovered source inventory from Appendix D: 25 production Java files, 3 test/verification Java files, pom.xml, verify-local.sh, and checks/ExternalConstructionProbe.java (intentional negative compilation probe).
+
+The README is newly authored for this recovery package. Review and run the project before publishing.
