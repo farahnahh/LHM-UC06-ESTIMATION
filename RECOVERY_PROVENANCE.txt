@@ -1,9 +1,9 @@
-UC06 recovery package – provenance notice
+UC06 – Provenance Notice
 
-This project was reconstructed from the Appendix D software listing in CP6UA19O_A2_Appendix_D_Software_Listing.docx, recovered from the user's Library. It is NOT the original standalone Maven project archive and cannot be represented as byte-for-byte identical to the original workspace.
+This project was reconstructed from the software listing rather than the original standalone Maven project archive, so it cannot be represented as byte-for-byte identical to the original workspace.
 
-The OCL file is a separately recovered Library artifact: UC06_OCL_v2.ocl.
+specification/UC06_OCL_v2.ocl is included separately alongside the Java listing.
 
-Recovered source inventory from Appendix D: 25 production Java files, 3 test/verification Java files, pom.xml, verify-local.sh, and checks/ExternalConstructionProbe.java (intentional negative compilation probe).
+Source inventory: 25 production Java files, 3 test/verification Java files, pom.xml, verify-local.sh, and checks/ExternalConstructionProbe.java (intentional negative compilation probe).
 
-The README is newly authored for this recovery package. Review and run the project before publishing.
+RECOVERED_FILE_HASHES.txt records the SHA-256 baseline captured at initial commit bf22921, before subsequent documentation-only updates to README.md and this notice.
